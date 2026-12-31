@@ -16,16 +16,25 @@ concurrency:
 jobs:
   build-macos-x64:
     name: Build x64 DMG and publish release
-    runs-on: macos-15-intel
+    # Intel 标准 runner 经常排不到队，改在 arm64 runner 上用 Rosetta 2 跑 x64 Node，
+    # 这样 npm 看到的 process.arch 就是 x64，各原生依赖会安装 darwin-x64 预编译版本。
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Ensure Rosetta 2
+        run: softwareupdate --install-rosetta --agree-to-license || true
+
+      - name: Setup Node.js (x64 under Rosetta)
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          architecture: x64
           cache: npm
+
+      - name: Check target architecture
+        run: node -p "'Node ' + process.version + ' arch=' + process.arch + ' platform=' + process.platform"
 
       - name: Prepare empty secret placeholder
         run: |
