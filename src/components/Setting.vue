@@ -650,7 +650,7 @@ const autoCheckUpdates = async (forceShowDialog) => {
   await fetch('https://api.github.com/repos/SchneeHertz/exhentai-manga-manager/releases/latest', {
     headers: {
       'Accept': 'application/vnd.github+json',
-      'Authorization': 'Bearer ' + gh_token,
+      ...(gh_token ? { 'Authorization': 'Bearer ' + gh_token } : {}),
       'X-GitHub-Api-Version': '2022-11-28'
     }
   })

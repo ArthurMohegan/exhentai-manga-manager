@@ -89,6 +89,8 @@ let screenWidth
 let sendImageLock = false
 // 当前阅读会话状态：{ book, entries, root, prepared, preparing }
 let viewerState = null
+// 每次打开/关闭阅读器递增，旧会话的后台缩略图任务据此停止，避免切换书籍时互相干扰
+let viewerSession = 0
 
 const createTray = () => {
   if (tray) return
@@ -341,11 +343,16 @@ const setProgressBar = (progress) => {
 }
 
 const clearFolder = async (Folder) => {
-  try {
-    await fs.promises.rm(Folder, { recursive: true, force: true })
-    await fs.promises.mkdir(Folder, { recursive: true })
-  } catch (err) {
-    console.log(err)
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      await fs.promises.rm(Folder, { recursive: true, force: true })
+      await fs.promises.mkdir(Folder, { recursive: true })
+      return
+    } catch (err) {
+      // 旧阅读会话可能仍在写入，重试清理
+      console.log(err)
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
   }
 }
 
@@ -869,14 +876,17 @@ const resolveImagePath = async (filepath) => {
 // 关闭阅读器时清理本次会话解压出来的图片
 ipcMain.handle('clear-viewer-cache', async () => {
   sendImageLock = false
+  viewerSession++
   viewerState = null
   await clearFolder(VIEWER_PATH)
   return true
 })
 
 ipcMain.handle('load-manga-image-list', async (event, book) => {
+  const session = ++viewerSession
   sendImageLock = false
   await clearFolder(VIEWER_PATH)
+  if (session !== viewerSession) return []
   viewerState = null
 
   const { filepath, type, id: bookId } = book
@@ -904,7 +914,7 @@ ipcMain.handle('load-manga-image-list', async (event, book) => {
       ;(async () => {
         // 分批解压只为读取尺寸、生成缩略图，原图按需解压
         const batchSize = 40
-        for (let start = 0; start < entries.length && sendImageLock; start += batchSize) {
+        for (let start = 0; start < entries.length && sendImageLock && session === viewerSession; start += batchSize) {
           const batch = entries.slice(start, start + batchSize)
           const batchDir = path.join(TEMP_PATH, nanoid(8))
           try {
@@ -917,17 +927,19 @@ ipcMain.handle('load-manga-image-list', async (event, book) => {
             } else {
               await extractArchiveEntries(filepath, batch.map(entry => entry.relativePath), batchDir)
             }
-            for (let offset = 0; offset < batch.length && sendImageLock; offset++) {
+            const thumbnailJobs = []
+            for (let offset = 0; offset < batch.length && sendImageLock && session === viewerSession; offset++) {
               const entry = batch[offset]
               const index = start + offset + 1
               const extracted = extractedMap ? extractedMap.get(entry.entryIndex) : path.join(batchDir, entry.relativePath)
               if (!extracted) continue
               try {
                 const { width, height } = await sharp(extracted, { failOnError: false }).metadata()
+                if (session !== viewerSession) break
                 entry.width = width
                 entry.height = height
                 sendViewerImage(bookId, index, entry.relativePath, `emm://image/${bookId}/${index}`, width, height, entries.length)
-                ;(async () => {
+                thumbnailJobs.push((async () => {
                   try {
                     let thumbnailPath = path.join(VIEWER_PATH, `thumb_${nanoid(8)}.jpg`)
                     if (path.extname(extracted) === '.gif') {
@@ -936,15 +948,21 @@ ipcMain.handle('load-manga-image-list', async (event, book) => {
                     } else {
                       await sharp(extracted, { failOnError: false }).resize({ width: thumbnailWidth }).toFile(thumbnailPath)
                     }
+                    if (session !== viewerSession) {
+                      await fs.promises.rm(thumbnailPath, { force: true })
+                      return
+                    }
                     sendViewerThumbnail(bookId, index, entry.relativePath, `emm://image/${bookId}/${index}`, thumbnailPath, entries.length)
                   } catch (e) {
                     console.log(`thumbnail ${entry.relativePath} failed because ${e}`)
                   }
-                })()
+                })())
               } catch (e) {
                 console.log(`process ${entry.relativePath} failed because ${e}`)
               }
             }
+            // 等本批缩略图全部生成完再清理解压目录，避免异步缩略图读不到临时文件
+            await Promise.allSettled(thumbnailJobs)
           } catch (e) {
             console.log(`extract ${filepath} failed because ${e}`)
           } finally {
@@ -962,15 +980,20 @@ ipcMain.handle('load-manga-image-list', async (event, book) => {
   sendImageLock = true
   ;(async () => {
     for (let index = 1; index <= list.length; index++) {
-      if (!sendImageLock) break
+      if (!sendImageLock || session !== viewerSession) break
       let imageFilepath = list[index - 1].absolutePath
       const extname = path.extname(imageFilepath)
       if (imageFilepath.search(/[%#]/) >= 0 || type === 'folder') {
         const newFilepath = path.join(VIEWER_PATH, `rename_${nanoid(8)}${extname}`)
         await fs.promises.copyFile(imageFilepath, newFilepath)
+        if (session !== viewerSession) {
+          await fs.promises.rm(newFilepath, { force: true })
+          break
+        }
         imageFilepath = newFilepath
       }
       let { width, height } = await sharp(imageFilepath, { failOnError: false }).metadata()
+      if (session !== viewerSession) break
       if (widthLimit !== 0 && width > widthLimit) {
         height = Math.floor(height * (widthLimit / width))
         width = widthLimit
@@ -982,25 +1005,37 @@ ipcMain.handle('load-manga-image-list', async (event, book) => {
             await sharp(imageFilepath, { failOnError: false })
               .resize({ width })
               .toFile(resizedFilepath)
+            if (session !== viewerSession) {
+              await fs.promises.rm(resizedFilepath, { force: true })
+              break
+            }
             imageFilepath = resizedFilepath
             break
         }
       }
+      if (session !== viewerSession) break
       sendViewerImage(bookId, index, list[index - 1].relativePath, imageFilepath, width, height, list.length)
       if (setting.viewerType !== 'comicread') {
         ;(async () => {
-          let thumbnailPath = path.join(VIEWER_PATH, `thumb_${nanoid(8)}.jpg`)
-          switch (extname) {
-            case '.gif':
-              thumbnailPath = imageFilepath
-              break
-            default:
+          try {
+            let thumbnailPath = path.join(VIEWER_PATH, `thumb_${nanoid(8)}.jpg`)
+            const isGif = extname === '.gif'
+            if (isGif) {
+              thumbnailPath = path.join(VIEWER_PATH, `thumb_${nanoid(8)}.gif`)
+              await fs.promises.copyFile(imageFilepath, thumbnailPath)
+            } else {
               await sharp(imageFilepath, { failOnError: false })
                 .resize({ width: thumbnailWidth })
                 .toFile(thumbnailPath)
-              break
+            }
+            if (session !== viewerSession) {
+              await fs.promises.rm(thumbnailPath, { force: true })
+              return
+            }
+            sendViewerThumbnail(bookId, index, list[index - 1].relativePath, imageFilepath, thumbnailPath, list.length)
+          } catch (e) {
+            console.log(`thumbnail ${index} failed because ${e}`)
           }
-          sendViewerThumbnail(bookId, index, list[index - 1].relativePath, imageFilepath, thumbnailPath, list.length)
         })()
       }
     }

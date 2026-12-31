@@ -29,6 +29,8 @@
 
 **[使用说明](https://github.com/SchneeHertz/exhentai-manga-manager/wiki/中文说明)** | **[FAQ](https://github.com/SchneeHertz/exhentai-manga-manager/wiki/FAQ)**
 
+> **macOS (Intel x64) 分支说明**：本仓库在 `sinkol/exhentai-manga-manager` 的 macOS 适配分支（支持 PDF 导入、压缩包按需解压、随包通用版 `7zz`）基础上，补充了 Intel x64 构建与阅读器稳定性修复。构建、打包与改动说明见 [BUILD-MACOS-x64.md](./BUILD-MACOS-x64.md)；其余功能与上游一致。
+
 </div>
 
 ![cover.jpg](https://raw.githubusercontent.com/SchneeHertz/exhentai-manga-manager/master/screenshots/cover.jpg)
